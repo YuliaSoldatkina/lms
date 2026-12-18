@@ -1,3 +1,175 @@
+from django.contrib.auth.models import User, Group
 from django.test import TestCase
+from rest_framework.test import APIClient
+from rest_framework import status
+from .models import Course, Lesson, Subscription
 
-# Create your tests here.
+
+class LessonTestCase(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+        # Группа модераторов
+        self.moderator_group, _ = Group.objects.get_or_create(name='Модераторы')
+
+        # Обычный пользователь
+        self.user = User.objects.create_user(
+            username='student', password='testpass123'
+        )
+        # Модератор
+        self.moderator = User.objects.create_user(
+            username='moderator', password='testpass123'
+        )
+        self.moderator.groups.add(self.moderator_group)
+
+        # Курс и урок
+        self.course = Course.objects.create(title='Test Course', owner=self.user)
+        self.lesson = Lesson.objects.create(
+            title='Test Lesson',
+            course=self.course,
+            owner=self.user,
+            video_link='https://youtube.com/watch?v=test'
+        )
+
+    # ---------- CRUD уроков ----------
+
+    def test_lesson_list(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get('/api/lessons/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['count'], 1)
+
+    def test_lesson_retrieve(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get(f'/api/lessons/{self.lesson.id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['title'], 'Test Lesson')
+
+    def test_lesson_create(self):
+        self.client.force_authenticate(user=self.user)
+        data = {
+            'title': 'New Lesson',
+            'course': self.course.id,
+            'video_link': 'https://youtube.com/watch?v=new'
+        }
+        response = self.client.post('/api/lessons/', data)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(Lesson.objects.filter(title='New Lesson').exists())
+
+    def test_lesson_update(self):
+        self.client.force_authenticate(user=self.user)
+        data = {
+            'title': 'Updated Lesson',
+            'course': self.course.id,
+            'video_link': 'https://youtube.com/watch?v=updated'
+        }
+        response = self.client.put(f'/api/lessons/{self.lesson.id}/', data)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.lesson.refresh_from_db()
+        self.assertEqual(self.lesson.title, 'Updated Lesson')
+
+    def test_lesson_delete(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.delete(f'/api/lessons/{self.lesson.id}/')
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Lesson.objects.filter(id=self.lesson.id).exists())
+
+    # ---------- Валидатор ссылок ----------
+
+    def test_lesson_create_invalid_url(self):
+        self.client.force_authenticate(user=self.user)
+        data = {
+            'title': 'Bad Lesson',
+            'course': self.course.id,
+            'video_link': 'https://skillbox.ru/course'
+        }
+        response = self.client.post('/api/lessons/', data)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('video_link', response.data)
+
+    # ---------- Права доступа ----------
+
+    def test_lesson_create_anonymous(self):
+        # Аноним не может создать урок
+        response = self.client.post('/api/lessons/', {
+            'title': 'Anon Lesson',
+            'course': self.course.id
+        })
+        self.assertIn(response.status_code, [status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN])
+
+    def test_lesson_create_by_moderator(self):
+        # Модератор не может создавать уроки
+        self.client.force_authenticate(user=self.moderator)
+        response = self.client.post('/api/lessons/', {
+            'title': 'Mod Lesson',
+            'course': self.course.id
+        })
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    # ---------- Подписка ----------
+
+    def test_subscribe(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post('/api/subscriptions/', {'course_id': self.course.id})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['message'], 'подписка добавлена')
+        self.assertTrue(Subscription.objects.filter(
+            user=self.user, course=self.course
+        ).exists())
+
+    def test_unsubscribe(self):
+        Subscription.objects.create(user=self.user, course=self.course)
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post('/api/subscriptions/', {'course_id': self.course.id})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['message'], 'подписка удалена')
+        self.assertFalse(Subscription.objects.filter(
+            user=self.user, course=self.course
+        ).exists())
+
+    def test_subscription_anonymous(self):
+        response = self.client.post('/api/subscriptions/', {'course_id': self.course.id})
+        self.assertIn(response.status_code, [status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN])
+
+    def test_course_is_subscribed_field(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get(f'/api/courses/{self.course.id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('is_subscribed', response.data)
+        self.assertFalse(response.data['is_subscribed'])
+
+        # Подпишемся и проверим снова
+        Subscription.objects.create(user=self.user, course=self.course)
+        response = self.client.get(f'/api/courses/{self.course.id}/')
+        self.assertTrue(response.data['is_subscribed'])
+
+    # ---------- Пагинация ----------
+
+    def test_lesson_pagination(self):
+        # Создадим ещё 12 уроков, чтобы было больше одной страницы
+        for i in range(12):
+            Lesson.objects.create(
+                title=f'Lesson {i}',
+                course=self.course,
+                owner=self.user,
+                video_link='https://youtube.com/watch?v=test'
+            )
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get('/api/lessons/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        # По умолчанию page_size=10
+        self.assertEqual(len(response.data['results']), 10)
+        self.assertEqual(response.data['count'], 13)  # 1 старый + 12 новых
+
+    def test_lesson_pagination_page_size_param(self):
+        for i in range(12):
+            Lesson.objects.create(
+                title=f'Lesson {i}',
+                course=self.course,
+                owner=self.user,
+                video_link='https://youtube.com/watch?v=test'
+            )
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get('/api/lessons/?page_size=5')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data['results']), 5)
