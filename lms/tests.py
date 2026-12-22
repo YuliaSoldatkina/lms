@@ -2,8 +2,8 @@ from django.contrib.auth.models import User, Group
 from django.test import TestCase
 from rest_framework.test import APIClient
 from rest_framework import status
-from .models import Course, Lesson, Subscription
-
+from unittest.mock import patch
+from .models import Course, Lesson, Subscription, Payment
 
 class LessonTestCase(TestCase):
     def setUp(self):
@@ -173,3 +173,74 @@ class LessonTestCase(TestCase):
         response = self.client.get('/api/lessons/?page_size=5')
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(len(response.data['results']), 5)
+
+
+from unittest.mock import patch
+
+
+class PaymentTestCase(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            username='payer', password='testpass123'
+        )
+        self.course = Course.objects.create(title='Paid Course', owner=self.user)
+
+    @patch('lms.services.stripe.Product.create')
+    @patch('lms.services.stripe.Price.create')
+    @patch('lms.services.stripe.checkout.Session.create')
+    def test_create_payment(self, mock_session, mock_price, mock_product):
+        # Настраиваем, что вернут замоканные вызовы Stripe
+        mock_product.return_value = {'id': 'prod_test_123'}
+        mock_price.return_value = {'id': 'price_test_123'}
+        mock_session.return_value = {
+            'id': 'cs_test_123',
+            'url': 'https://checkout.stripe.com/pay/cs_test_123',
+        }
+
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post('/api/payments/', {'course_id': self.course.id})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['stripe_session_id'], 'cs_test_123')
+        self.assertEqual(response.data['payment_link'], 'https://checkout.stripe.com/pay/cs_test_123')
+
+        # Проверяем, что платёж сохранён в базе
+        payment = Payment.objects.first()
+        self.assertIsNotNone(payment)
+        self.assertEqual(payment.user, self.user)
+        self.assertEqual(payment.course, self.course)
+        self.assertEqual(payment.stripe_session_id, 'cs_test_123')
+        self.assertEqual(payment.status, 'pending')
+
+        # Проверяем, что Stripe вызван с правильными аргументами
+        mock_product.assert_called_once()
+        mock_price.assert_called_once()
+        mock_session.assert_called_once()
+
+    @patch('lms.services.stripe.Product.create')
+    @patch('lms.services.stripe.Price.create')
+    @patch('lms.services.stripe.checkout.Session.create')
+    def test_create_payment_price_in_kopecks(self, mock_session, mock_price, mock_product):
+        mock_product.return_value = {'id': 'prod_test_123'}
+        mock_price.return_value = {'id': 'price_test_123'}
+        mock_session.return_value = {
+            'id': 'cs_test_123',
+            'url': 'https://checkout.stripe.com/pay/cs_test_123',
+        }
+
+        self.client.force_authenticate(user=self.user)
+        self.client.post('/api/payments/', {'course_id': self.course.id})
+
+        # Проверяем, что цена передана в копейках (1000 * 100 = 100000)
+        call_kwargs = mock_price.call_args.kwargs
+        self.assertEqual(call_kwargs['unit_amount'], 100000)
+
+    def test_create_payment_anonymous(self):
+        response = self.client.post('/api/payments/', {'course_id': self.course.id})
+        self.assertIn(response.status_code, [status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN])
+
+    def test_create_payment_course_not_found(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post('/api/payments/', {'course_id': 99999})
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
