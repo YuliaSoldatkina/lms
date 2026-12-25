@@ -244,3 +244,56 @@ class PaymentTestCase(TestCase):
         self.client.force_authenticate(user=self.user)
         response = self.client.post('/api/payments/', {'course_id': 99999})
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+from django.utils import timezone
+from datetime import timedelta
+from .tasks import send_course_update_email, deactivate_inactive_users
+
+
+class CeleryTasksTestCase(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username='subscriber', password='testpass123', email='sub@example.com'
+        )
+        self.course = Course.objects.create(title='Test Course', owner=self.user)
+        Subscription.objects.create(user=self.user, course=self.course)
+
+    def test_send_course_update_email(self):
+        # Вызываем задачу напрямую (без .delay), чтобы проверить логику
+        result = send_course_update_email(self.course.id)
+        self.assertIn('Письма отправлены', result)
+
+    def test_send_course_update_email_no_subscribers(self):
+        # Курс без подписчиков
+        other_course = Course.objects.create(title='No Subs', owner=self.user)
+        result = send_course_update_email(other_course.id)
+        self.assertEqual(result, 'Нет подписчиков')
+
+    def test_send_course_update_email_course_not_found(self):
+        result = send_course_update_email(99999)
+        self.assertIn('не найден', result)
+
+    def test_deactivate_inactive_users(self):
+        # Пользователь, который не заходил 40 дней
+        inactive_user = User.objects.create_user(
+            username='inactive', password='testpass123'
+        )
+        inactive_user.last_login = timezone.now() - timedelta(days=40)
+        inactive_user.save()
+
+        # Пользователь, который заходил вчера
+        active_user = User.objects.create_user(
+            username='active', password='testpass123'
+        )
+        active_user.last_login = timezone.now() - timedelta(days=1)
+        active_user.save()
+
+        result = deactivate_inactive_users()
+
+        inactive_user.refresh_from_db()
+        active_user.refresh_from_db()
+
+        self.assertFalse(inactive_user.is_active)
+        self.assertTrue(active_user.is_active)
+        self.assertIn('Заблокировано', result)

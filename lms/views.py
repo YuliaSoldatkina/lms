@@ -1,9 +1,3 @@
-from .models import Course, Lesson, Subscription, Payment
-from .services import (
-    create_stripe_product,
-    create_stripe_price,
-    create_stripe_session,
-)
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes
 from rest_framework import viewsets
 from rest_framework.permissions import IsAuthenticated
@@ -11,9 +5,15 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from django.shortcuts import get_object_or_404
 
-from .models import Course, Lesson, Subscription
+from .models import Course, Lesson, Subscription, Payment
 from .serializers import CourseSerializer, LessonSerializer
 from .paginators import StandardResultsSetPagination
+from .services import (
+    create_stripe_product,
+    create_stripe_price,
+    create_stripe_session,
+)
+from .tasks import send_course_update_email
 from users.permissions import IsModerator, IsNotModerator, IsOwner
 
 
@@ -34,6 +34,11 @@ class CourseViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(owner=self.request.user)
+
+    def perform_update(self, serializer):
+        course = serializer.save()
+        # Задача отправки письма подписчикам вызывается после успешного обновления
+        send_course_update_email.delay(course.id)
 
     def get_queryset(self):
         user = self.request.user
@@ -150,17 +155,14 @@ class PaymentView(APIView):
         course_id = request.data.get('course_id')
         course = get_object_or_404(Course, id=course_id)
 
-        # Сумма — возьмём цену курса, если есть поле price, иначе фиксированную
-        amount = getattr(course, 'price', None) or 1000  # 1000 рублей по умолчанию
+        amount = getattr(course, 'price', None) or 1000
 
-        # 1. Создаём запись платежа у себя (пока без ссылок)
         payment = Payment.objects.create(
             user=user,
             course=course,
             amount=amount,
         )
 
-        # 2. Создаём продукт, цену и сессию в Stripe
         product_data = create_stripe_product(
             name=f'Курс: {course.title}',
             description=course.description or '',
@@ -175,12 +177,10 @@ class PaymentView(APIView):
             cancel_url='https://example.com/cancel',
         )
 
-        # 3. Сохраняем id сессии и ссылку в наш Payment
         payment.stripe_session_id = session_data['session_id']
         payment.payment_link = session_data['payment_link']
         payment.save()
 
-        # 4. Возвращаем данные платежа
         return Response({
             'payment_id': payment.id,
             'amount': str(payment.amount),
